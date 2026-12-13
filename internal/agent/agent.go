@@ -1077,6 +1077,10 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 	var stepMessages []fantasy.Message
 	var foldedPromptInsertions []foldedPromptInsertion
 	var shouldSummarize bool
+	// compactedOnFirstStep and tooSmall describe why the stream stopped
+	// for lack of room.
+	var compactedOnFirstStep bool
+	var tooSmall *contextTooSmallError
 	// Written from OnToolCall and read from OnToolResult, which fantasy
 	// invokes concurrently for parallel tool calls.
 	sanitizedToolCalls := csync.NewMap[string, bool]()
@@ -1365,7 +1369,7 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 			return a.messages.Update(genCtx, *currentAssistant)
 		},
 		StopWhen: []fantasy.StopCondition{
-			func(_ []fantasy.StepResult) bool {
+			func(steps []fantasy.StepResult) bool {
 				if a.disableAutoSummarize {
 					return false
 				}
@@ -1383,6 +1387,11 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 				} else if !compaction.ShouldCompact(used, cw, call.MaxOutputTokens) {
 					return false
 				}
+				compactedOnFirstStep = len(steps) <= 1
+				if call.contextTooSmall(compactedOnFirstStep) {
+					tooSmall = &contextTooSmallError{contextWindow: cw}
+					return true
+				}
 				shouldSummarize = true
 				return true
 			},
@@ -1393,6 +1402,9 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 	})
 
 	a.eventPromptResponded(call.SessionID, call.Model, time.Since(startTime).Truncate(time.Second))
+	if err == nil && tooSmall != nil {
+		err = tooSmall
+	}
 
 	// Final writes use a context detached from the run: workspace shutdown
 	// cancels ctx before agent goroutines finish, and the turn's ending
@@ -1444,6 +1456,8 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 		linkStyle := lipgloss.NewStyle().Foreground(tone.Guac).Underline(true)
 		if isCancelErr {
 			currentAssistant.AddFinish(message.FinishReasonCanceled, "User canceled request", "")
+		} else if errors.As(err, &tooSmall) {
+			currentAssistant.AddFinish(message.FinishReasonError, "Context window too small", tooSmall.advice())
 		} else if errors.Is(err, errRefused) {
 			// Every retry was refused; keep the refusal banner rather than
 			// reporting a generic provider error.
@@ -1505,7 +1519,7 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 		case summarizeErr != nil:
 			return nil, summarizeErr
 		case len(currentAssistant.ToolCalls()) > 0:
-			a.enqueue(call.continueAs(continuationResumed))
+			a.enqueue(call.resumeAfterCompaction(compactedOnFirstStep))
 			continued = true
 		}
 	}
